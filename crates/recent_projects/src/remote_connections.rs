@@ -126,6 +126,84 @@ impl Settings for RemoteSettings {
     }
 }
 
+fn connections_match_identity(
+    existing: &RemoteConnectionOptions,
+    target: &RemoteConnectionOptions,
+) -> bool {
+    match (existing, target) {
+        (
+            RemoteConnectionOptions::Ssh(existing),
+            RemoteConnectionOptions::Ssh(target),
+        ) => {
+            existing.host == target.host
+                && existing.username == target.username
+                && existing.port == target.port
+        }
+        (
+            RemoteConnectionOptions::Wsl(existing),
+            RemoteConnectionOptions::Wsl(target),
+        ) => {
+            existing.distro_name == target.distro_name
+                && existing.user == target.user
+        }
+        (
+            RemoteConnectionOptions::Docker(existing),
+            RemoteConnectionOptions::Docker(target),
+        ) => existing.container_id == target.container_id,
+        #[cfg(any(test, feature = "test-support"))]
+        (
+            RemoteConnectionOptions::Mock(existing),
+            RemoteConnectionOptions::Mock(target),
+        ) => existing.id == target.id,
+        _ => false,
+    }
+}
+
+fn find_existing_remote_workspace(
+    connection_options: &RemoteConnectionOptions,
+    paths: &[PathBuf],
+    cx: &mut AsyncApp,
+) -> Option<(WindowHandle<MultiWorkspace>, gpui::Entity<Workspace>)> {
+    cx.update(|cx| {
+        let mut best: Option<(WindowHandle<MultiWorkspace>, gpui::Entity<Workspace>)> = None;
+        let mut best_has_path_match = false;
+
+        for window_handle in cx
+            .windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<MultiWorkspace>())
+        {
+            let Ok(multi_workspace) = window_handle.read(cx) else {
+                continue;
+            };
+            for workspace in multi_workspace.workspaces() {
+                let project = workspace.read(cx).project().read(cx);
+                let Some(existing_options) = project.remote_connection_options(cx) else {
+                    continue;
+                };
+                if !connections_match_identity(&existing_options, connection_options) {
+                    continue;
+                }
+
+                let has_path_match = paths.iter().any(|path| {
+                    project.worktrees(cx).any(|worktree| {
+                        let root = worktree.read(cx).abs_path();
+                        path.starts_with(root.as_ref())
+                    })
+                });
+
+                if has_path_match && !best_has_path_match {
+                    best = Some((window_handle, workspace.clone()));
+                    best_has_path_match = true;
+                } else if best.is_none() {
+                    best = Some((window_handle, workspace.clone()));
+                }
+            }
+        }
+        best
+    })
+}
+
 pub async fn open_remote_project(
     connection_options: RemoteConnectionOptions,
     paths: Vec<PathBuf>,
@@ -133,6 +211,30 @@ pub async fn open_remote_project(
     open_options: workspace::OpenOptions,
     cx: &mut AsyncApp,
 ) -> Result<()> {
+    if open_options.replace_window.is_none()
+        && open_options.open_new_workspace != Some(true)
+    {
+        if let Some((window, workspace)) =
+            find_existing_remote_workspace(&connection_options, &paths, cx)
+        {
+            window
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_paths(
+                            paths,
+                            workspace::OpenOptions::default(),
+                            None,
+                            window,
+                            cx,
+                        )
+                    })
+                })?
+                .await;
+            return Ok(());
+        }
+    }
+
     let created_new_window = open_options.replace_window.is_none();
 
     let (existing, open_visible) = find_existing_workspace(
@@ -595,6 +697,72 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    #[test]
+    fn test_connections_match_identity_ssh() {
+        let base = SshConnectionOptions {
+            host: "example.com".into(),
+            username: Some("user".to_string()),
+            port: Some(22),
+            ..Default::default()
+        };
+
+        let same = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "example.com".into(),
+            username: Some("user".to_string()),
+            port: Some(22),
+            password: Some("secret".to_string()),
+            nickname: Some("my-server".to_string()),
+            ..Default::default()
+        });
+
+        assert!(
+            connections_match_identity(&RemoteConnectionOptions::Ssh(base.clone()), &same),
+            "Should match when host/username/port are the same, ignoring password/nickname"
+        );
+
+        let different_host = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "other.com".into(),
+            username: Some("user".to_string()),
+            port: Some(22),
+            ..Default::default()
+        });
+        assert!(
+            !connections_match_identity(
+                &RemoteConnectionOptions::Ssh(base.clone()),
+                &different_host
+            ),
+            "Should not match when host differs"
+        );
+
+        let different_port = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "example.com".into(),
+            username: Some("user".to_string()),
+            port: Some(2222),
+            ..Default::default()
+        });
+        assert!(
+            !connections_match_identity(
+                &RemoteConnectionOptions::Ssh(base.clone()),
+                &different_port
+            ),
+            "Should not match when port differs"
+        );
+
+        let different_user = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "example.com".into(),
+            username: Some("other".to_string()),
+            port: Some(22),
+            ..Default::default()
+        });
+        assert!(
+            !connections_match_identity(
+                &RemoteConnectionOptions::Ssh(base.clone()),
+                &different_user
+            ),
+            "Should not match when username differs"
+        );
     }
 
     #[gpui::test]
